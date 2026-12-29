@@ -1,0 +1,190 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Smart Water Tank Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
+<style>
+  :root { --bg:#f4f7fb; --card:#fff; --text:#1d2433; --muted:#6b7385; --blue:#2f7fd8; --red:#d64545; --green:#2e9d6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
+  header { padding:20px 24px; background:var(--blue); color:#fff; }
+  header h1 { margin:0; font-size:22px; font-weight:600; }
+  header p { margin:4px 0 0; opacity:.85; font-size:14px; }
+  main { max-width:1100px; margin:0 auto; padding:20px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px, 1fr)); gap:14px; }
+  .card { background:var(--card); border-radius:12px; padding:16px 18px; box-shadow:0 1px 3px rgba(0,0,0,.06); }
+  .label { color:var(--muted); font-size:13px; }
+  .value { font-size:28px; font-weight:600; margin-top:6px; }
+  .small { font-size:13px; color:var(--muted); margin-top:4px; }
+  .tank { height:120px; width:70px; border:3px solid #9fb3cc; border-radius:0 0 10px 10px; position:relative; overflow:hidden; margin-top:8px; }
+  .water { position:absolute; bottom:0; left:0; right:0; background:#6fb1f0; transition:height .6s; }
+  .alert-ok { color:var(--green); }
+  .alert-bad { color:var(--red); }
+  .section { margin-top:18px; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid #e6eaf0; }
+  th { color:var(--muted); font-weight:500; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Smart Water Tank</h1>
+  <p>Monitoring level air, suhu, kelembapan, dan prediksi berbasis machine learning</p>
+</header>
+<main>
+  <div class="grid">
+    <div class="card">
+      <div class="label">Level air sekarang</div>
+      <div style="display:flex; gap:16px; align-items:flex-end;">
+        <div class="tank"><div class="water" id="water" style="height:0%"></div></div>
+        <div>
+          <div class="value" id="level">-</div>
+          <div class="small" id="levelCm">-</div>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="label">Suhu</div>
+      <div class="value" id="temp">-</div>
+      <div class="label" style="margin-top:12px">Kelembapan</div>
+      <div class="value" id="hum">-</div>
+    </div>
+    <div class="card">
+      <div class="label">Prediksi 1 jam lagi</div>
+      <div class="value" id="pred">-</div>
+      <div class="small" id="predChange">-</div>
+      <div class="label" style="margin-top:12px">Perkiraan habis dalam</div>
+      <div class="value" id="hoursLeft">-</div>
+    </div>
+    <div class="card">
+      <div class="label">Status kebocoran</div>
+      <div class="value" id="leak">-</div>
+      <div class="small" id="leakScore">-</div>
+      <div class="small" id="updated">-</div>
+    </div>
+  </div>
+
+  <div class="card section">
+    <div class="label">Level air & suhu, 24 jam terakhir</div>
+    <canvas id="chart" height="110"></canvas>
+  </div>
+
+  <div class="card section">
+    <div class="label" style="margin-bottom:8px">Riwayat training model (GitHub Actions)</div>
+    <table>
+      <thead><tr><th>Waktu</th><th>Versi</th><th>Sampel</th><th>MAE</th><th>RMSE</th><th>Rasio anomali</th></tr></thead>
+      <tbody id="runs"><tr><td colspan="6">Memuat...</td></tr></tbody>
+    </table>
+  </div>
+</main>
+
+<script>
+// ===== KONFIGURASI: isi dengan Project URL & anon key Supabase =====
+const SUPABASE_URL = "https://XXXXXXXX.supabase.co";
+const SUPABASE_ANON_KEY = "sb_publishable_ISI_KEY";  // Publishable key, BUKAN secret key
+const DEVICE_ID = "tank-01";
+// ===================================================================
+
+const db = supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+const fmtTime = (t) => new Date(t).toLocaleString("id-ID", { dateStyle: "short", timeStyle: "short" });
+const fmt = (v, d = 1) => (v === null || v === undefined ? "-" : Number(v).toFixed(d));
+let chart;
+
+function showReading(r) {
+  if (!r) return;
+  const pct = r.water_percent ?? 0;
+  document.getElementById("water").style.height = pct + "%";
+  document.getElementById("level").textContent = fmt(r.water_percent, 0) + "%";
+  document.getElementById("levelCm").textContent = fmt(r.water_level_cm) + " cm";
+  document.getElementById("temp").textContent = fmt(r.temperature) + " °C";
+  document.getElementById("hum").textContent = fmt(r.humidity, 0) + " %";
+  document.getElementById("updated").textContent = "Data terakhir: " + fmtTime(r.created_at);
+}
+
+function showPrediction(p) {
+  if (!p) return;
+  document.getElementById("pred").textContent = fmt(p.predicted_percent_1h, 0) + "%";
+  const c = p.predicted_change_1h;
+  document.getElementById("predChange").textContent =
+    (c > 0 ? "naik " : "turun ") + fmt(Math.abs(c)) + "% (model " + p.model_version + ")";
+  document.getElementById("hoursLeft").textContent =
+    p.hours_until_empty == null ? "Stabil" : fmt(p.hours_until_empty) + " jam";
+  const leak = document.getElementById("leak");
+  leak.textContent = p.is_anomaly ? "Indikasi bocor" : "Normal";
+  leak.className = "value " + (p.is_anomaly ? "alert-bad" : "alert-ok");
+  document.getElementById("leakScore").textContent = "Skor anomali: " + fmt(p.anomaly_score, 3);
+}
+
+async function loadReadings() {
+  const since = new Date(Date.now() - 24 * 3600 * 1000).toISOString();
+  const { data, error } = await db.from("sensor_readings").select("*")
+    .eq("device_id", DEVICE_ID).gte("created_at", since)
+    .order("created_at", { ascending: true }).limit(2000);
+  if (error) return console.error(error);
+  showReading(data[data.length - 1]);
+
+  const labels = data.map((r) => new Date(r.created_at).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }));
+  const cfg = {
+    type: "line",
+    data: {
+      labels,
+      datasets: [
+        { label: "Level air (%)", data: data.map((r) => r.water_percent), borderColor: "#2f7fd8", tension: .3, pointRadius: 0, yAxisID: "y" },
+        { label: "Suhu (°C)", data: data.map((r) => r.temperature), borderColor: "#e08a2c", tension: .3, pointRadius: 0, yAxisID: "y1" },
+      ],
+    },
+    options: {
+      interaction: { mode: "index", intersect: false },
+      scales: {
+        y: { min: 0, max: 100, title: { display: true, text: "%" } },
+        y1: { position: "right", grid: { drawOnChartArea: false }, title: { display: true, text: "°C" } },
+      },
+    },
+  };
+  if (chart) chart.destroy();
+  chart = new Chart(document.getElementById("chart"), cfg);
+}
+
+async function loadPrediction() {
+  const { data, error } = await db.from("predictions").select("*")
+    .eq("device_id", DEVICE_ID).order("created_at", { ascending: false }).limit(1);
+  if (error) return console.error(error);
+  showPrediction(data[0]);
+}
+
+async function loadRuns() {
+  const { data, error } = await db.from("model_runs").select("*")
+    .order("run_at", { ascending: false }).limit(10);
+  if (error) return console.error(error);
+  document.getElementById("runs").innerHTML = data.length
+    ? data.map((r) => `<tr><td>${fmtTime(r.run_at)}</td><td>${r.model_version}</td><td>${r.n_samples ?? "-"}</td>
+        <td>${fmt(r.mae, 2)}</td><td>${fmt(r.rmse, 2)}</td><td>${fmt((r.anomaly_rate ?? 0) * 100, 1)}%</td></tr>`).join("")
+    : '<tr><td colspan="6">Belum ada training.</td></tr>';
+}
+
+// Realtime: data sensor baru langsung tampil tanpa refresh
+db.channel("realtime-tank")
+  .on("postgres_changes", { event: "INSERT", schema: "public", table: "sensor_readings" }, (payload) => {
+    if (payload.new.device_id !== DEVICE_ID) return;
+    showReading(payload.new);
+    if (chart) {
+      chart.data.labels.push(new Date(payload.new.created_at).toLocaleTimeString("id-ID", { hour: "2-digit", minute: "2-digit" }));
+      chart.data.datasets[0].data.push(payload.new.water_percent);
+      chart.data.datasets[1].data.push(payload.new.temperature);
+      chart.update();
+    }
+  })
+  .on("postgres_changes", { event: "INSERT", schema: "public", table: "predictions" }, (payload) => {
+    if (payload.new.device_id === DEVICE_ID) showPrediction(payload.new);
+  })
+  .subscribe();
+
+loadReadings();
+loadPrediction();
+loadRuns();
+</script>
+</body>
+</html>
